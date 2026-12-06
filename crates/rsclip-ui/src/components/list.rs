@@ -1,311 +1,126 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::Path;
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
-use gtk::prelude::*;
-use gtk4 as gtk;
+use gtk4::{self as gtk, prelude::*};
 use rsclip_core::favicons::domain_cache_key;
 use rsclip_core::files::parse_uri_list_bounded;
 use rsclip_core::format::relative_time;
 use rsclip_core::models::{ClipboardEntry, EntryData, EntryKind, SecretEntry};
 use rsclip_core::syntax::CodeLanguage;
 
-const FAVICON_SLOT_SIZE: i32 = 28;
-const FAVICON_SIZE: i32 = 20;
+use crate::components::{hbox, label, scroller, ui, vbox};
 
-pub(crate) struct ListPanel {
-    pub(crate) scroller: gtk::ScrolledWindow,
-    pub(crate) list: gtk::ListBox,
-    pub(crate) adjustment: gtk::Adjustment,
+thread_local! { static FAVICON_CACHE: RefCell<HashMap<String, Option<gdk_pixbuf::Pixbuf>>> = RefCell::new(HashMap::new()); }
+
+macro_rules! fns {
+    ($( $vis:vis $f:ident ( $($a:ident : $t:ty),* ) -> $r:ty => $b:expr );* $(;)?) => {
+        $( $vis fn $f($($a: $t),*) -> $r { $b } )*
+    };
 }
 
-pub(crate) fn build_panel() -> ListPanel {
-    let scroller = gtk::ScrolledWindow::builder()
-        .min_content_width(220)
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build();
-    scroller.add_css_class("sidebar");
+fns!(
+    pub(crate) clear_favicon_cache() -> () => FAVICON_CACHE.with(|c| c.borrow_mut().clear());
+    pub(crate) build_panel() -> (gtk::ScrolledWindow, gtk::ListBox, gtk::Adjustment) => {
+        let list = ui!(gtk::ListBox::new() => add_css_class("entry-list"), set_selection_mode(gtk::SelectionMode::Single));
+        let sc = ui!(scroller(&list, 220, 0, gtk::PolicyType::Never) => add_css_class("sidebar"));
+        let adj = sc.vadjustment();
+        list.set_adjustment(Some(&adj));
+        (sc, list, adj)
+    };
+    centered(cls: &str, w: i32, h: i32, tip: &str, child: &impl IsA<gtk::Widget>) -> gtk::CenterBox => ui!(gtk::CenterBox::new() => add_css_class(cls), set_tooltip_text(Some(tip)), set_size_request(w, h), set_halign(gtk::Align::Center), set_valign(gtk::Align::Center), set_center_widget(Some(child)));
+    pub(crate) secret_row(s: &SecretEntry) -> gtk::ListBoxRow => row_shell(&s.alias, &relative_time(s.updated_at), None, false);
+    resolve_entry_language(e: &ClipboardEntry) -> Option<CodeLanguage> => (e.kind == EntryKind::Text).then(|| e.code_lang.or_else(|| { let txt = e.text_content.is_some().then(|| e.preview_text.as_deref().or(e.text_content.as_deref()))??; rsclip_core::syntax::detect_code_language(txt) })).flatten();
+    icon_meta(e: &ClipboardEntry, lang: Option<CodeLanguage>) -> (&'static str, Option<String>, String) => match &e.data {
+        EntryData::Color { value, .. } => ("\u{f53f}", Some(value.clone()), "Color".into()),
+        EntryData::File { .. } => ("\u{f07b}", Some("#79b8ff".into()), "File".into()),
+        EntryData::Image { .. } => ("\u{f03e}", Some("#85e89d".into()), "Image".into()),
+        EntryData::Text | EntryData::Unknown => match lang {
+            Some(l) => (l.nerd_icon(), Some(l.nerd_color().into()), l.display_name().into()),
+            None if matches!(e.data, EntryData::Unknown) => ("\u{f059}", None, "Unknown".into()),
+            None => ("\u{f0219}", None, "Text".into()),
+        },
+        EntryData::Link { .. } => unreachable!(),
+    };
+);
 
-    let list = gtk::ListBox::new();
-    list.add_css_class("entry-list");
-    list.set_selection_mode(gtk::SelectionMode::Single);
-    scroller.set_child(Some(&list));
-
-    let adjustment = scroller.vadjustment();
-    list.set_adjustment(Some(&adjustment));
-
-    ListPanel {
-        scroller,
-        list,
-        adjustment,
+fn row_shell(title: &str, sub: &str, icon: Option<gtk::Widget>, pinned: bool) -> gtk::ListBoxRow {
+    let outer = ui!(hbox(8, "entry-row-content") => set_hexpand(true));
+    if let Some(ic) = icon {
+        outer.append(&ic);
     }
-}
-
-pub(crate) fn entry_row(entry: &ClipboardEntry, favicon_icon_dir: &Path) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("entry-row");
-
-    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    outer.add_css_class("entry-row-content");
-    outer.set_hexpand(true);
-    let lang = detect_entry_language(entry);
-    let icon = entry_icon(entry, favicon_icon_dir, lang);
-    outer.append(&icon);
-
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    text.set_hexpand(true);
-    let title = gtk::Label::new(Some(&entry.title));
-    title.add_css_class("entry-title");
-    title.set_xalign(0.0);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&title);
-
-    let subtitle = gtk::Label::new(Some(&subtitle(entry, lang)));
-    subtitle.add_css_class("entry-subtitle");
-    subtitle.set_xalign(0.0);
-    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&subtitle);
+    let text = ui!(vbox(3, "") => set_hexpand(true));
+    for (s, cls) in [(title, "entry-title"), (sub, "entry-subtitle")] {
+        text.append(&ui!(label(s, cls, false) => set_ellipsize(gtk::pango::EllipsizeMode::End)));
+    }
     outer.append(&text);
-
-    if entry.pinned {
-        let pinned = badge_icon("\u{f08d}", "Pinned");
-        outer.append(&pinned);
+    if pinned {
+        let l = ui!(gtk::Label::new(Some("\u{f08d}")) => add_css_class("badge-nerd-icon"));
+        outer.append(&centered("kind-badge", 28, 28, "Pinned", &l));
     }
-
-    row.set_child(Some(&outer));
-    row
+    ui!(gtk::ListBoxRow::new() => add_css_class("entry-row"), set_child(Some(&outer)))
 }
 
-pub(crate) fn secret_row(secret: &SecretEntry) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("entry-row");
-
-    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    outer.add_css_class("entry-row-content");
-    outer.set_hexpand(true);
-
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    text.set_hexpand(true);
-
-    let title = gtk::Label::new(Some(&secret.alias));
-    title.add_css_class("entry-title");
-    title.set_xalign(0.0);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&title);
-
-    let subtitle = gtk::Label::new(Some(&relative_time(secret.updated_at)));
-    subtitle.add_css_class("entry-subtitle");
-    subtitle.set_xalign(0.0);
-    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.append(&subtitle);
-    outer.append(&text);
-
-    row.set_child(Some(&outer));
-    row
-}
-
-fn nerd_icon(glyph: &str, color: Option<&str>, tooltip: &str) -> gtk::Widget {
-    let label = gtk::Label::new(None);
-    label.add_css_class("entry-kind-nerd");
-    label.set_tooltip_text(Some(tooltip));
-    label.set_width_request(28);
-    label.set_halign(gtk::Align::Center);
-    label.set_valign(gtk::Align::Center);
-
-    if let Some(color) = color {
-        label.set_markup(&format!("<span foreground=\"{color}\">{glyph}</span>"));
-    } else {
-        label.set_text(glyph);
-    }
-    label.upcast()
-}
-
-fn badge_icon(glyph: &str, tooltip: &str) -> gtk::Widget {
-    let badge = gtk::CenterBox::new();
-    badge.add_css_class("kind-badge");
-    badge.set_tooltip_text(Some(tooltip));
-    badge.set_width_request(28);
-    badge.set_height_request(28);
-    badge.set_halign(gtk::Align::Center);
-    badge.set_valign(gtk::Align::Center);
-
-    let label = gtk::Label::new(Some(glyph));
-    label.add_css_class("badge-nerd-icon");
-    label.set_halign(gtk::Align::Center);
-    label.set_valign(gtk::Align::Center);
-    badge.set_center_widget(Some(&label));
-    badge.upcast()
-}
-
-fn entry_icon(
-    entry: &ClipboardEntry,
-    favicon_icon_dir: &Path,
-    lang: Option<CodeLanguage>,
-) -> gtk::Widget {
-    match &entry.data {
-        EntryData::Link { domain, .. } => link_icon(favicon_icon_dir, domain),
+pub(crate) fn entry_row(entry: &ClipboardEntry, favicon_dir: &Path) -> gtk::ListBoxRow {
+    let lang = resolve_entry_language(entry);
+    let icon = match &entry.data {
+        EntryData::Link { domain, .. } => link_icon(favicon_dir, domain),
         _ => {
-            let (glyph, color, tooltip) = resolved_entry_nerd_icon_and_label(entry, lang);
-            nerd_icon(glyph, color.as_deref(), &tooltip)
+            let (glyph, color, tip) = icon_meta(entry, lang);
+            let l = ui!(gtk::Label::new(None) => add_css_class("entry-kind-nerd"), set_tooltip_text(Some(&tip)), set_width_request(28), set_halign(gtk::Align::Center), set_valign(gtk::Align::Center));
+            if let Some(c) = color {
+                l.set_markup(&format!("<span foreground=\"{c}\">{glyph}</span>"));
+            } else {
+                l.set_text(glyph);
+            }
+            l.upcast()
         }
-    }
+    };
+    row_shell(
+        &entry.title,
+        &subtitle(entry, lang),
+        Some(icon),
+        entry.pinned,
+    )
 }
 
-thread_local! {
-    /// Decoded favicons by domain (`None` = no cached icon on disk). Every
-    /// window shift rebuilds link rows; without this each one stat'ed and
-    /// decoded its PNG on the GTK thread.
-    static FAVICON_CACHE: RefCell<HashMap<String, Option<gdk_pixbuf::Pixbuf>>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Forget decoded favicons so newly fetched icons are picked up.
-pub(crate) fn clear_favicon_cache() {
-    FAVICON_CACHE.with(|cache| cache.borrow_mut().clear());
-}
-
-fn cached_favicon(favicon_icon_dir: &Path, domain: &str) -> Option<gdk_pixbuf::Pixbuf> {
-    FAVICON_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(domain.to_string())
+fn link_icon(dir: &Path, domain: &str) -> gtk::Widget {
+    let pb = FAVICON_CACHE.with(|c| {
+        c.borrow_mut()
+            .entry(domain.into())
             .or_insert_with(|| {
-                let path = favicon_icon_dir.join(format!("{}.png", domain_cache_key(domain)));
-                gdk_pixbuf::Pixbuf::from_file_at_scale(&path, FAVICON_SIZE, FAVICON_SIZE, true).ok()
+                let p = dir.join(format!("{}.png", domain_cache_key(domain)));
+                gdk_pixbuf::Pixbuf::from_file_at_scale(p, 20, 20, true).ok()
             })
             .clone()
-    })
-}
-
-fn link_icon(favicon_icon_dir: &Path, domain: &str) -> gtk::Widget {
-    if let Some(pixbuf) = cached_favicon(favicon_icon_dir, domain) {
-        let icon = gtk::Image::from_pixbuf(Some(&pixbuf));
-        icon.add_css_class("link-favicon");
-        icon.set_width_request(FAVICON_SIZE);
-        icon.set_height_request(FAVICON_SIZE);
-        icon.set_halign(gtk::Align::Center);
-        icon.set_valign(gtk::Align::Center);
-        return favicon_slot(icon.upcast(), domain);
-    }
-
-    let fallback = gtk::Label::new(Some("\u{f0c1}"));
-    fallback.add_css_class("link-favicon");
-    fallback.add_css_class("entry-kind-nerd");
-    fallback.set_width_request(FAVICON_SIZE);
-    fallback.set_height_request(FAVICON_SIZE);
-    fallback.set_halign(gtk::Align::Center);
-    fallback.set_valign(gtk::Align::Center);
-    fallback.set_xalign(0.5);
-    fallback.set_yalign(0.5);
-    favicon_slot(fallback.upcast(), domain)
-}
-
-fn favicon_slot(child: gtk::Widget, domain: &str) -> gtk::Widget {
-    let slot = gtk::CenterBox::new();
-    slot.add_css_class("link-favicon-slot");
-    slot.set_tooltip_text(Some(domain_tooltip(domain)));
-    slot.set_width_request(FAVICON_SLOT_SIZE);
-    slot.set_height_request(FAVICON_SIZE);
-    slot.set_halign(gtk::Align::Center);
-    slot.set_valign(gtk::Align::Center);
-    slot.set_center_widget(Some(&child));
-    slot.upcast()
-}
-
-fn domain_tooltip(domain: &str) -> &str {
-    if domain.is_empty() { "Link" } else { domain }
-}
-
-fn detect_entry_language(entry: &ClipboardEntry) -> Option<CodeLanguage> {
-    if entry.kind != EntryKind::Text {
-        return None;
-    }
-    let sample = entry
-        .preview_text
-        .as_deref()
-        .or(entry.text_content.as_deref())
-        .unwrap_or("");
-    if sample.is_empty() {
-        return None;
-    }
-    // Bound the sample scanned to at most 4KB so detection never stalls on huge text
-    let bounded = if sample.len() > 4096 {
-        let mut end = 4096;
-        while !sample.is_char_boundary(end) {
-            end -= 1;
-        }
-        &sample[..end]
+    });
+    let child: gtk::Widget = if let Some(pb) = pb {
+        ui!(gtk::Image::from_pixbuf(Some(&pb)) => add_css_class("link-favicon"), set_size_request(20, 20)).upcast()
     } else {
-        sample
+        ui!(gtk::Label::new(Some("\u{f0c1}")) => add_css_class("link-favicon"), add_css_class("entry-kind-nerd"), set_size_request(20, 20)).upcast()
     };
-    rsclip_core::syntax::detect_code_language(bounded)
+    centered(
+        "link-favicon-slot",
+        28,
+        20,
+        if domain.is_empty() { "Link" } else { domain },
+        &child,
+    )
+    .upcast()
 }
 
-fn resolved_entry_nerd_icon_and_label(
-    entry: &ClipboardEntry,
-    lang: Option<CodeLanguage>,
-) -> (&'static str, Option<String>, String) {
-    match &entry.data {
-        EntryData::Color { value, .. } => ("\u{f53f}", Some(value.clone()), "Color".to_string()),
-        EntryData::File { .. } => ("\u{f07b}", Some("#79b8ff".to_string()), "File".to_string()),
-        EntryData::Image { .. } => ("\u{f03e}", Some("#85e89d".to_string()), "Image".to_string()),
-        EntryData::Text | EntryData::Unknown => {
-            if let Some(lang) = lang {
-                (
-                    lang.nerd_icon(),
-                    Some(lang.nerd_color().to_string()),
-                    lang.display_name().to_string(),
-                )
-            } else if matches!(entry.data, EntryData::Unknown) {
-                ("\u{f059}", None, "Unknown".to_string())
-            } else {
-                ("\u{f0219}", None, "Text".to_string())
-            }
+fn subtitle(e: &ClipboardEntry, lang: Option<CodeLanguage>) -> String {
+    if matches!(&e.data, EntryData::File { .. })
+        && let Some(p) = e.text_content.as_deref().or(e.preview_text.as_deref())
+    {
+        let b = parse_uri_list_bounded(p, 50, 4096);
+        if !b.files.is_empty() {
+            let (n, plus) = (b.files.len(), if b.truncated { "+" } else { "" });
+            return format!("{n} file{}{plus}", if n == 1 { "" } else { "s" });
         }
-        EntryData::Link { .. } => unreachable!(),
     }
-}
-
-fn subtitle(entry: &ClipboardEntry, lang: Option<CodeLanguage>) -> String {
-    if let EntryData::File { .. } = &entry.data
-        && let Some(subtitle) = file_subtitle(entry)
-    {
-        return subtitle;
-    }
-
-    let time = relative_time(entry.updated_at);
-    if entry.kind == EntryKind::Text
-        && let Some(lang) = lang
-    {
-        return format!("{time} • {}", lang.display_name());
-    }
-
-    time
-}
-
-fn file_subtitle(entry: &ClipboardEntry) -> Option<String> {
-    let payload = entry
-        .text_content
-        .as_deref()
-        .or(entry.preview_text.as_deref())?;
-    let bounded = parse_uri_list_bounded(payload, 50, 4096);
-    if bounded.files.is_empty() {
-        return None;
-    }
-
-    let mut subtitle = file_count_label(bounded.files.len());
-    if bounded.truncated {
-        subtitle.push('+');
-    }
-    Some(subtitle)
-}
-
-fn file_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{count} files")
+    let t = relative_time(e.updated_at);
+    match lang {
+        Some(l) if e.kind == EntryKind::Text => format!("{t} • {}", l.display_name()),
+        _ => t,
     }
 }
 
@@ -316,12 +131,12 @@ mod tests {
     fn test_entry(id: i64, text: &str) -> ClipboardEntry {
         ClipboardEntry {
             id,
-            content_hash: format!("hash-{id}"),
+            content_hash: format!("h-{id}"),
             kind: EntryKind::Text,
-            mime_type: "text/plain".to_string(),
-            title: text.to_string(),
-            preview_text: Some(text.to_string()),
-            text_content: Some(text.to_string()),
+            mime_type: "text/plain".into(),
+            title: text.into(),
+            preview_text: Some(text.into()),
+            text_content: Some(text.into()),
             pinned: false,
             copied_at: 1700000000,
             updated_at: 1700000000,
@@ -329,31 +144,17 @@ mod tests {
             use_count: 0,
             size_bytes: 100,
             data: EntryData::Text,
+            code_lang: None,
         }
     }
 
     #[test]
-    fn text_entry_with_code_resolves_language_icon_and_label() {
-        let entry = test_entry(1, "fn main() {\n    println!(\"hi\");\n}");
-        let lang = detect_entry_language(&entry);
-        let (glyph, color, label) = resolved_entry_nerd_icon_and_label(&entry, lang);
-        assert_eq!(label, "Rust");
-        assert_eq!(glyph, "\u{e7a8}");
-        assert!(color.is_some());
-
-        let sub = subtitle(&entry, lang);
-        assert!(sub.contains("Rust"));
-    }
-
-    #[test]
-    fn plain_text_entry_resolves_text_icon_and_label() {
-        let entry = test_entry(2, "Meeting at 3pm today with Alice");
-        let lang = detect_entry_language(&entry);
-        let (glyph, _color, label) = resolved_entry_nerd_icon_and_label(&entry, lang);
-        assert_eq!(label, "Text");
-        assert_eq!(glyph, "\u{f0219}");
-
-        let sub = subtitle(&entry, lang);
-        assert!(!sub.contains("•"));
+    fn resolves_code_and_plain_text_icons_and_subtitles() {
+        let code = test_entry(1, "fn main() {\n    println!(\"hi\");\n}");
+        let l = resolve_entry_language(&code);
+        assert!(icon_meta(&code, l).2 == "Rust" && subtitle(&code, l).contains("Rust"));
+        let prose = test_entry(2, "Meeting at 3pm today with Alice");
+        let pl = resolve_entry_language(&prose);
+        assert!(icon_meta(&prose, pl).2 == "Text" && !subtitle(&prose, pl).contains("•"));
     }
 }

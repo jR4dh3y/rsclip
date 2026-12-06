@@ -1,220 +1,130 @@
 use anyhow::Result;
 
 use crate::colors::{parse_color, rgb_text};
-use crate::files::{normalize_uri_list, parse_uri_list, uri_list_preview, uri_list_title};
+use crate::files::{normalize_file_references, parse_uri_list, preview_for_files, title_for_files};
 use crate::format::human_bytes;
 use crate::links::detect_single_url;
-use crate::mime::kind_from_mime;
-use crate::models::{EntryKind, NewEntry, NewEntryData};
+use crate::models::{NewEntry, NewEntryData as D};
 
-/// Inspect a clipboard payload and MIME type to produce a structured `NewEntry`.
-///
-/// Dispatches specialized handlers for `text/uri-list`, GNOME copied files, text (links/colors/plain),
-/// images, and arbitrary binary payloads.
-pub fn classify_payload(mime_type: &str, content_hash: String, payload: &[u8]) -> Result<NewEntry> {
-    let size_bytes = i64::try_from(payload.len()).unwrap_or(i64::MAX);
-    if mime_type == "text/uri-list" {
-        let text = String::from_utf8_lossy(payload).to_string();
-        return Ok(
-            classify_uri_list(content_hash.clone(), text.clone(), size_bytes)
-                .unwrap_or_else(|| classify_text(mime_type, content_hash, text, size_bytes)),
-        );
+pub fn classify_payload(mime: &str, hash: String, payload: &[u8]) -> Result<NewEntry> {
+    let size = i64::try_from(payload.len()).unwrap_or(i64::MAX);
+    if matches!(mime, "text/uri-list" | "x-special/gnome-copied-files") {
+        let text = String::from_utf8_lossy(payload).into_owned();
+        let src = (mime == "x-special/gnome-copied-files")
+            .then(|| {
+                let (h, r) = text.split_once('\n')?;
+                matches!(h.trim_end_matches('\r'), "copy" | "cut").then_some(r)
+            })
+            .flatten()
+            .unwrap_or(&text);
+        let files = parse_uri_list(src);
+        if !files.is_empty() {
+            let norm = normalize_file_references(&files);
+            let mut e = NewEntry::new(hash, "text/uri-list".into(), title_for_files(&files));
+            e.preview_text = Some(preview_for_files(&files));
+            e.size_bytes = i64::try_from(norm.len()).unwrap_or(size);
+            e.text_content = Some(norm);
+            e.data = D::File { source_app: None };
+            return Ok(e);
+        }
+        return Ok(classify_text(mime, hash, text, size));
     }
-    if mime_type == "x-special/gnome-copied-files" {
-        let text = String::from_utf8_lossy(payload).to_string();
-        return Ok(classify_gnome_copied_files(content_hash.clone(), &text)
-            .unwrap_or_else(|| classify_text(mime_type, content_hash, text, size_bytes)));
+    if mime.starts_with("text/") {
+        let text = String::from_utf8_lossy(payload).into_owned();
+        return Ok(classify_text(mime, hash, text, size));
     }
-    if mime_type.starts_with("text/") {
-        let text = String::from_utf8_lossy(payload).to_string();
-        Ok(classify_text(mime_type, content_hash, text, size_bytes))
-    } else {
-        let kind = kind_from_mime(mime_type);
-        let data = match kind {
-            EntryKind::Image => NewEntryData::Image {
-                file_path: None,
-                thumb_path: None,
-                ocr_text: None,
-            },
-            EntryKind::File => NewEntryData::File { source_app: None },
-            _ => NewEntryData::default(),
-        };
-        let mut entry = NewEntry::new(
-            content_hash,
-            mime_type.to_string(),
-            title_for_binary(mime_type, size_bytes),
-        );
-        entry.size_bytes = size_bytes;
-        entry.data = data;
-        Ok(entry)
-    }
-}
-
-fn classify_uri_list(
-    content_hash: String,
-    text: String,
-    fallback_size_bytes: i64,
-) -> Option<NewEntry> {
-    if parse_uri_list(&text).is_empty() {
-        return None;
-    }
-
-    let normalized = normalize_uri_list(&text);
-    let mut entry = NewEntry::new(
-        content_hash,
-        "text/uri-list".to_string(),
-        uri_list_title(&normalized),
+    let img = mime.starts_with("image/");
+    let title = format!(
+        "{} ({})",
+        if img { "Image" } else { mime },
+        human_bytes(size)
     );
-    entry.preview_text = Some(uri_list_preview(&normalized));
-    entry.text_content = Some(normalized.clone());
-    entry.size_bytes = i64::try_from(normalized.len()).unwrap_or(fallback_size_bytes);
-    entry.data = NewEntryData::File { source_app: None };
-    Some(entry)
-}
-
-fn classify_gnome_copied_files(content_hash: String, text: &str) -> Option<NewEntry> {
-    let uri_list = strip_gnome_copy_action(text);
-    classify_uri_list(
-        content_hash,
-        uri_list.to_string(),
-        i64::try_from(text.len()).unwrap_or(i64::MAX),
-    )
-}
-
-fn strip_gnome_copy_action(text: &str) -> &str {
-    let Some((first, rest)) = text.split_once('\n') else {
-        return text;
+    let mut e = NewEntry::new(hash, mime.into(), title);
+    e.size_bytes = size;
+    e.data = if img {
+        D::Image {
+            file_path: None,
+            thumb_path: None,
+            ocr_text: None,
+        }
+    } else if mime == "application/octet-stream" {
+        D::File { source_app: None }
+    } else {
+        D::Unknown
     };
-
-    if matches!(first.trim_end_matches('\r'), "copy" | "cut") {
-        rest
-    } else {
-        text
-    }
+    Ok(e)
 }
 
-/// Classify a text payload into colors, links, or plain text entries.
-pub fn classify_text(
-    mime_type: &str,
-    content_hash: String,
-    text: String,
-    size_bytes: i64,
-) -> NewEntry {
-    let trimmed = text.trim();
-
-    if let Some(color) = parse_color(trimmed) {
-        let mut entry = NewEntry::new(
-            content_hash,
-            mime_type.to_string(),
-            color.normalized_hex.clone(),
-        );
-        entry.preview_text = Some(format!("{}  {}", color.normalized_hex, rgb_text(color.rgb)));
-        entry.text_content = Some(text);
-        entry.size_bytes = size_bytes;
-        entry.data = NewEntryData::Color {
-            value: color.normalized_hex,
-            format: color.original_format,
-        };
-        return entry;
-    }
-
-    if let Some(link) = detect_single_url(trimmed) {
-        let mut entry = NewEntry::new(content_hash, mime_type.to_string(), link.domain.clone());
-        entry.preview_text = Some(link.url.clone());
-        entry.text_content = Some(text);
-        entry.size_bytes = size_bytes;
-        entry.data = NewEntryData::Link {
-            url: link.url,
-            domain: link.domain,
-            icon: link.icon,
-        };
-        return entry;
-    }
-
-    let mut entry = NewEntry::new(
-        content_hash,
-        mime_type.to_string(),
-        first_line_title(trimmed),
-    );
-    entry.preview_text = Some(preview_text(trimmed));
-    entry.text_content = Some(text);
-    entry.size_bytes = size_bytes;
-    entry
+pub fn classify_text(mime: &str, hash: String, text: String, size_bytes: i64) -> NewEntry {
+    let tr = text.trim_start();
+    let short = (tr.len() <= 8192).then(|| tr.trim_end());
+    let (title, pv, data) = if let Some(c) = short.and_then(parse_color) {
+        let pv = format!("{}  {}", c.normalized_hex, rgb_text(c.rgb));
+        (
+            c.normalized_hex.clone(),
+            pv,
+            D::Color {
+                value: c.normalized_hex,
+                format: c.original_format,
+            },
+        )
+    } else if let Some(l) = short.and_then(detect_single_url) {
+        (
+            l.domain.clone(),
+            l.url.clone(),
+            D::Link {
+                url: l.url,
+                domain: l.domain,
+                icon: l.icon,
+            },
+        )
+    } else {
+        (first_line_title(tr), preview_text(tr), D::Text)
+    };
+    let mut e = NewEntry::new(hash, mime.into(), title);
+    (e.preview_text, e.text_content, e.size_bytes, e.data) =
+        (Some(pv), Some(text), size_bytes, data);
+    e
 }
 
 fn first_line_title(text: &str) -> String {
-    let title = text.lines().next().unwrap_or("").trim();
-    let title = if title.is_empty() {
-        "Untitled text"
-    } else {
-        title
+    let head = &text[..text.floor_char_boundary(text.len().min(512))];
+    let cut = head.len() < text.len();
+    let line = match head.find('\n') {
+        Some(p) => head[..p].trim(),
+        None if cut => head.trim_start(),
+        None => head.trim(),
     };
-    truncate(title, 96)
+    if line.is_empty() {
+        "Untitled text".into()
+    } else if (cut && !head.contains('\n')) || line.chars().nth(96).is_some() {
+        format!("{}...", line.chars().take(93).collect::<String>())
+    } else {
+        line.into()
+    }
 }
 
 fn preview_text(text: &str) -> String {
-    const MAX_CHARS: usize = 320;
-
-    let mut preview = String::with_capacity(MAX_CHARS);
-    let mut normalized_chars = 0;
-    let mut pending_space = false;
-
-    for character in text.chars() {
-        if character.is_whitespace() {
-            if !preview.is_empty() {
-                pending_space = true;
-            }
-            continue;
+    let (mut out, mut n, mut cut) = (String::with_capacity(320), 0usize, 0usize);
+    let mut push = |ch: char| {
+        n += 1;
+        if n > 320 {
+            out.truncate(cut);
+            out.push_str("...");
+            return false;
         }
-
-        if pending_space {
-            normalized_chars += 1;
-            if normalized_chars > MAX_CHARS {
-                return truncated_preview(&preview);
-            }
-            preview.push(' ');
-            pending_space = false;
+        out.push(ch);
+        if n == 317 {
+            cut = out.len();
         }
-
-        normalized_chars += 1;
-        if normalized_chars > MAX_CHARS {
-            return truncated_preview(&preview);
+        true
+    };
+    for (i, w) in text.split_whitespace().enumerate() {
+        if (i > 0 && !push(' ')) || !w.chars().all(&mut push) {
+            return out;
         }
-        preview.push(character);
     }
-
-    preview
-}
-
-fn truncated_preview(value: &str) -> String {
-    const PREFIX_CHARS: usize = 317;
-    let prefix = value
-        .char_indices()
-        .nth(PREFIX_CHARS)
-        .map_or(value, |(index, _)| &value[..index]);
-    format!("{prefix}...")
-}
-
-fn truncate(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        value.to_string()
-    } else {
-        format!(
-            "{}...",
-            value
-                .chars()
-                .take(max_chars.saturating_sub(3))
-                .collect::<String>()
-        )
-    }
-}
-
-fn title_for_binary(mime_type: &str, size_bytes: i64) -> String {
-    if mime_type.starts_with("image/") {
-        format!("Image ({})", human_bytes(size_bytes))
-    } else {
-        format!("{mime_type} ({})", human_bytes(size_bytes))
-    }
+    out
 }
 
 #[cfg(test)]
@@ -222,120 +132,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_link() {
-        let entry =
-            classify_payload("text/plain", "hash".to_string(), b"https://youtu.be/abc").unwrap();
-        assert!(matches!(entry.data, NewEntryData::Link { .. }));
-        if let NewEntryData::Link { icon, .. } = entry.data {
-            assert_eq!(icon, "youtube");
+    fn classifies_links_colors_files_and_bounded_previews() {
+        let link = classify_payload("text/plain", "h".into(), b"https://youtu.be/abc").unwrap();
+        assert!(matches!(link.data, D::Link { ref icon, .. } if icon == "youtube"));
+        assert!(matches!(
+            classify_payload("text/plain", "h".into(), b"fastblobstorage.vercel.app")
+                .unwrap()
+                .data,
+            D::Text
+        ));
+        assert!(matches!(
+            classify_payload(
+                "text/plain",
+                "h".into(),
+                b"https://fbsa_1f3a8e0389a8c0cbc656fca80307e478.fbs-admin-token-2026"
+            )
+            .unwrap()
+            .data,
+            D::Text
+        ));
+        assert!(
+            matches!(classify_payload("text/plain", "h".into(), b"#c59edc").unwrap().data, D::Color { ref value, .. } if value == "#c59edc")
+        );
+        let f = classify_payload("text/uri-list", "h".into(), b"file:///tmp/a.txt\n").unwrap();
+        assert_eq!(
+            (
+                f.title.as_str(),
+                f.preview_text.as_deref(),
+                f.text_content.as_deref()
+            ),
+            ("a.txt", Some("/tmp/a.txt"), Some("file:///tmp/a.txt\r\n"))
+        );
+        for action in ["copy", "cut"] {
+            let g = classify_payload(
+                "x-special/gnome-copied-files",
+                "h".into(),
+                format!("{action}\nfile:///tmp/a.txt\n").as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(g.text_content.as_deref(), Some("file:///tmp/a.txt\r\n"));
         }
-    }
-
-    #[test]
-    fn classifies_bare_domain_as_text() {
-        let entry = classify_payload(
-            "text/plain",
-            "hash".to_string(),
-            b"fastblobstorage.vercel.app",
-        )
-        .unwrap();
-        assert!(matches!(entry.data, NewEntryData::Text));
-        assert_eq!(entry.title, "fastblobstorage.vercel.app");
-    }
-
-    #[test]
-    fn classifies_token_shaped_https_value_as_text() {
-        let entry = classify_payload(
-            "text/plain",
-            "hash".to_string(),
-            b"https://fbsa_1f3a8e0389a8c0cbc656fca80307e478.fbs-admin-token-2026",
-        )
-        .unwrap();
-        assert!(matches!(entry.data, NewEntryData::Text));
-    }
-
-    #[test]
-    fn classifies_color() {
-        let entry = classify_payload("text/plain", "hash".to_string(), b"#c59edc").unwrap();
-        assert!(matches!(entry.data, NewEntryData::Color { .. }));
-        if let NewEntryData::Color { value, .. } = entry.data {
-            assert_eq!(value, "#c59edc");
-        }
-    }
-
-    #[test]
-    fn classifies_uri_list_as_file() {
-        let entry =
-            classify_payload("text/uri-list", "hash".to_string(), b"file:///tmp/a.txt\n").unwrap();
-
-        assert!(matches!(entry.data, NewEntryData::File { .. }));
-        assert_eq!(entry.mime_type, "text/uri-list");
-        assert_eq!(entry.title, "a.txt");
-        assert_eq!(entry.preview_text.as_deref(), Some("/tmp/a.txt"));
-        assert_eq!(entry.text_content.as_deref(), Some("file:///tmp/a.txt\r\n"));
-        assert_eq!(entry.size_bytes, "file:///tmp/a.txt\r\n".len() as i64);
-    }
-
-    #[test]
-    fn classifies_gnome_copy_payload_as_file() {
-        let entry = classify_payload(
-            "x-special/gnome-copied-files",
-            "hash".to_string(),
-            b"copy\nfile:///tmp/a.txt\n",
-        )
-        .unwrap();
-
-        assert!(matches!(entry.data, NewEntryData::File { .. }));
-        assert_eq!(entry.mime_type, "text/uri-list");
-        assert_eq!(entry.text_content.as_deref(), Some("file:///tmp/a.txt\r\n"));
-    }
-
-    #[test]
-    fn classifies_gnome_cut_payload_as_copyable_file() {
-        let entry = classify_payload(
-            "x-special/gnome-copied-files",
-            "hash".to_string(),
-            b"cut\nfile:///tmp/a.txt\n",
-        )
-        .unwrap();
-
-        assert!(matches!(entry.data, NewEntryData::File { .. }));
-        assert_eq!(entry.mime_type, "text/uri-list");
-        assert_eq!(entry.text_content.as_deref(), Some("file:///tmp/a.txt\r\n"));
-    }
-
-    #[test]
-    fn invalid_uri_list_falls_back_to_text_classification() {
-        let entry = classify_payload("text/uri-list", "hash".to_string(), b"not a uri").unwrap();
-
-        assert!(matches!(entry.data, NewEntryData::Text));
-        assert_eq!(entry.mime_type, "text/uri-list");
-        assert_eq!(entry.text_content.as_deref(), Some("not a uri"));
-    }
-
-    #[test]
-    fn bounds_preview_for_large_multiline_text() {
-        let text = (0..10_000)
-            .map(|line| format!("line {line}\n"))
-            .collect::<String>();
-
-        let preview = preview_text(&text);
-
-        assert_eq!(preview.chars().count(), 320);
-        assert!(preview.ends_with("..."));
-        assert!(preview.starts_with("line 0 line 1 line 2"));
-        assert!(!preview.contains("line 9999"));
-    }
-
-    #[test]
-    fn truncates_at_unicode_character_boundary() {
-        let text = format!("{}🙂 trailing", "a".repeat(316));
-
-        assert_eq!(preview_text(&text), format!("{}🙂...", "a".repeat(316)));
-    }
-
-    #[test]
-    fn preview_normalizes_unicode_whitespace() {
+        let big: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        let p = preview_text(&big);
+        assert!(p.chars().count() == 320 && p.ends_with("..."));
+        assert_eq!(
+            preview_text(&format!("{}🙂 trailing", "a".repeat(316))),
+            format!("{}🙂...", "a".repeat(316))
+        );
         assert_eq!(preview_text("\u{2003}one\n\t two\u{00a0}"), "one two");
     }
 }

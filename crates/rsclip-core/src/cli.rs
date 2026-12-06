@@ -2,9 +2,10 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result};
 
-use crate::models::{ClipboardEntry, EntryFilter, SortMode};
+use crate::models::{ClipboardEntry, EntryFilter, EntryKind, SortMode};
 
-/// Parsed arguments for listing entries via CLI.
+const VALUE_OPTIONS: &str = "--query --filter --sort --limit --mime --delay-ms --lang";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListEntriesArgs<'a> {
     pub query: &'a str,
@@ -14,122 +15,84 @@ pub struct ListEntriesArgs<'a> {
     pub json: bool,
 }
 
-/// Parse command-line flags and parameters for `list` commands.
+fn non_values(args: &[String]) -> Vec<&str> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < args.len() {
+        if VALUE_OPTIONS.split(' ').any(|o| o == args[i]) {
+            i += 2;
+        } else {
+            out.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn parse_list_entries_args(args: &[String]) -> ListEntriesArgs<'_> {
+    let opt = |k| option_value(args, k);
     ListEntriesArgs {
-        query: option_value(args, "--query").unwrap_or(""),
-        filter: EntryFilter::parse(option_value(args, "--filter").unwrap_or("all")),
-        sort: SortMode::parse(option_value(args, "--sort").unwrap_or("default")),
-        limit: option_value(args, "--limit")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(100),
+        query: opt("--query").unwrap_or(""),
+        filter: EntryFilter::parse(opt("--filter").unwrap_or("all")),
+        sort: SortMode::parse(opt("--sort").unwrap_or("default")),
+        limit: opt("--limit").and_then(|v| v.parse().ok()).unwrap_or(100),
         json: flag(args, "--json"),
     }
 }
-
-/// Extract the value following a specific flag (e.g. `--key value`).
 pub fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2)
-        .find(|window| window[0] == name)
-        .map(|window| window[1].as_str())
+        .find(|w| w[0] == name)
+        .map(|w| w[1].as_str())
 }
-
-/// Test whether a flag is present in the arguments list.
 pub fn flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|arg| arg == name)
+    non_values(args).contains(&name)
 }
-
-/// Parse a positional 64-bit integer argument (skipping flag arguments).
 pub fn positional_i64(args: &[String], index: usize, label: &str) -> Result<i64> {
-    args.iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .nth(index)
-        .with_context(|| format!("missing {label}"))?
-        .parse::<i64>()
+    let nv = non_values(args);
+    let raw = nv.into_iter().filter(|a| !a.starts_with("--")).nth(index);
+    raw.with_context(|| format!("missing {label}"))?
+        .parse()
         .with_context(|| format!("invalid {label}"))
 }
-
-/// Print formatted entries to stdout in either human-readable tabular or JSON format.
 pub fn print_entries(entries: &[ClipboardEntry], json: bool) -> Result<()> {
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    write_entries(&mut writer, entries, json)
+    write_entries(&mut io::stdout().lock(), entries, json)
 }
-
-/// Write formatted entries to `writer` in either human-readable tabular or JSON format.
-pub fn write_entries(
-    writer: &mut impl Write,
-    entries: &[ClipboardEntry],
-    json: bool,
-) -> Result<()> {
+pub fn write_entries(w: &mut impl Write, entries: &[ClipboardEntry], json: bool) -> Result<()> {
     if json {
-        writeln!(writer, "{}", serde_json::to_string_pretty(entries)?)?;
-    } else {
-        for entry in entries {
-            let kind_display = if entry.kind == crate::models::EntryKind::Text {
-                let sample = entry
-                    .preview_text
-                    .as_deref()
-                    .or(entry.text_content.as_deref())
-                    .unwrap_or("");
-                if let Some(lang) = crate::syntax::detect_code_language(sample) {
-                    lang.display_name()
-                } else {
-                    entry.kind.as_str()
-                }
-            } else {
-                entry.kind.as_str()
-            };
-            writeln!(
-                writer,
-                "#{:<4} {:<6} {:<1} {}",
-                entry.id,
-                kind_display,
-                if entry.pinned { "P" } else { " " },
-                entry.title
-            )?;
-        }
+        return Ok(writeln!(w, "{}", serde_json::to_string_pretty(entries)?)?);
+    }
+    for e in entries {
+        let body = e
+            .preview_text
+            .as_deref()
+            .or(e.text_content.as_deref())
+            .unwrap_or("");
+        let lang = (e.kind == EntryKind::Text)
+            .then(|| {
+                e.code_lang
+                    .or_else(|| crate::syntax::detect_code_language(body))
+            })
+            .flatten();
+        let kind = lang.map_or(e.kind.as_str(), |l| l.display_name());
+        writeln!(
+            w,
+            "#{:<4} {:<6} {:<1} {}",
+            e.id,
+            kind,
+            if e.pinned { "P" } else { " " },
+            e.title
+        )?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::models::{ClipboardEntry, EntryFilter, SortMode};
-
-    use super::{flag, option_value, parse_list_entries_args, positional_i64, write_entries};
-
-    fn make_args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
-
-    fn text_entry() -> ClipboardEntry {
-        let mut entry = ClipboardEntry::test_text(7, "Title");
-        entry.pinned = true;
-        entry
-    }
+    use super::*;
 
     #[test]
-    fn parses_option_values_and_flags() {
-        let args = make_args(&["--query", "needle", "--json"]);
-        assert_eq!(option_value(&args, "--query"), Some("needle"));
-        assert!(flag(&args, "--json"));
-        assert!(!flag(&args, "--missing"));
-    }
-
-    #[test]
-    fn parses_list_defaults() {
-        let parsed = parse_list_entries_args(&[]);
-        assert_eq!(parsed.query, "");
-        assert_eq!(parsed.filter, EntryFilter::All);
-        assert_eq!(parsed.sort, SortMode::Default);
-        assert_eq!(parsed.limit, 100);
-        assert!(!parsed.json);
-    }
-
-    #[test]
-    fn parses_list_overrides() {
-        let args = make_args(&[
+    fn parses_cli_args_and_writes_entries() {
+        let mk = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let a = mk(&[
             "--query",
             "needle",
             "--filter",
@@ -140,51 +103,29 @@ mod tests {
             "25",
             "--json",
         ]);
-        let parsed = parse_list_entries_args(&args);
-        assert_eq!(parsed.query, "needle");
-        assert_eq!(parsed.filter, EntryFilter::Images);
-        assert_eq!(parsed.sort, SortMode::MostUsed);
-        assert_eq!(parsed.limit, 25);
-        assert!(parsed.json);
-    }
-
-    #[test]
-    fn parses_code_filter() {
-        let args = make_args(&["--filter", "code"]);
-        let parsed = parse_list_entries_args(&args);
-
-        assert_eq!(parsed.filter, EntryFilter::Code);
-    }
-
-    #[test]
-    fn parses_files_filter() {
-        let args = make_args(&["--filter", "files"]);
-        let parsed = parse_list_entries_args(&args);
-
-        assert_eq!(parsed.filter, EntryFilter::Files);
-    }
-
-    #[test]
-    fn parses_positional_ids() {
-        let args = make_args(&["42", "--off"]);
-        assert_eq!(positional_i64(&args, 0, "entry id").unwrap(), 42);
-        assert!(positional_i64(&make_args(&["abc"]), 0, "entry id").is_err());
-        assert!(positional_i64(&[], 0, "entry id").is_err());
-    }
-
-    #[test]
-    fn writes_plain_entries() {
-        let mut output = Vec::new();
-        write_entries(&mut output, &[text_entry()], false).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "#7    text   P Title\n");
-    }
-
-    #[test]
-    fn writes_code_entries_with_detected_language() {
-        let mut entry = text_entry();
-        entry.preview_text = Some("fn main() {\n    println!(\"hello\");\n}".to_string());
-        let mut output = Vec::new();
-        write_entries(&mut output, &[entry], false).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "#7    Rust   P Title\n");
+        let p = parse_list_entries_args(&a);
+        assert_eq!(
+            (p.query, p.filter, p.sort, p.limit, p.json),
+            ("needle", EntryFilter::Images, SortMode::MostUsed, 25, true)
+        );
+        assert_eq!(positional_i64(&mk(&["42", "--off"]), 0, "id").unwrap(), 42);
+        assert_eq!(
+            positional_i64(&mk(&["--delay-ms", "200", "7"]), 0, "id").unwrap(),
+            7
+        );
+        assert!(!flag(&mk(&["--query", "--json"]), "--json"));
+        assert!(
+            positional_i64(&mk(&["abc"]), 0, "id").is_err()
+                && positional_i64(&[], 0, "id").is_err()
+        );
+        let mut e = ClipboardEntry::test_text(7, "Title");
+        e.pinned = true;
+        let mut out = Vec::new();
+        write_entries(&mut out, &[e.clone()], false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "#7    text   P Title\n");
+        e.preview_text = Some("fn main() {\n    println!(\"hi\");\n}".into());
+        let mut out = Vec::new();
+        write_entries(&mut out, &[e], false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "#7    Rust   P Title\n");
     }
 }

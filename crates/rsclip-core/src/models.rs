@@ -1,9 +1,28 @@
-use std::fmt;
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+use crate::syntax::CodeLanguage;
+
+macro_rules! simple_enum {
+    ($name:ident; $n:literal; $first:ident, $( $v:ident ),+ ; parse $def:ident; $( $($k:literal)|+ => $t:ident ),+) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        #[repr(u8)]
+        pub enum $name { #[default] $first, $( $v, )* }
+        impl $name {
+            pub const ALL: [Self; $n] = [ Self::$first, $( Self::$v, )* ];
+            pub fn parse(v: &str) -> Self { match v.trim().to_ascii_lowercase().as_str() { $( $($k)|+ => Self::$t, )* _ => Self::$def } }
+        }
+    };
+}
+macro_rules! pub_struct {
+    ($(#[$m:meta])* $name:ident; $( $(#[$fm:meta])* $f:ident : $t:ty );* $(;)?) => {
+        $(#[$m])* pub struct $name { $( $(#[$fm])* pub $f: $t, )* }
+    };
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[repr(u8)]
 pub enum EntryKind {
     Text,
     Image,
@@ -12,142 +31,91 @@ pub enum EntryKind {
     File,
     Unknown,
 }
-
 impl EntryKind {
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Image => "image",
-            Self::Link => "link",
-            Self::Color => "color",
-            Self::File => "file",
-            Self::Unknown => "unknown",
-        }
+        ["text", "image", "link", "color", "file", "unknown"][*self as usize]
     }
 }
-
 impl fmt::Display for EntryKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
-
 impl FromStr for EntryKind {
     type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(match value {
-            "text" => Self::Text,
-            "image" => Self::Image,
-            "link" => Self::Link,
-            "color" => Self::Color,
-            "file" => Self::File,
-            _ => Self::Unknown,
-        })
+    fn from_str(v: &str) -> Result<Self, ()> {
+        const ALL: [EntryKind; 6] = [
+            EntryKind::Text,
+            EntryKind::Image,
+            EntryKind::Link,
+            EntryKind::Color,
+            EntryKind::File,
+            EntryKind::Unknown,
+        ];
+        Ok(ALL
+            .into_iter()
+            .find(|k| k.as_str() == v)
+            .unwrap_or(Self::Unknown))
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub enum EntryData {
-    #[default]
-    Text,
-    Image {
-        file_path: String,
-        thumb_path: Option<String>,
-        ocr_text: Option<String>,
-    },
-    Link {
-        url: String,
-        domain: String,
-        icon: String,
-    },
-    Color {
-        value: String,
-        format: String,
-    },
-    File {
-        source_app: Option<String>,
-    },
-    Unknown,
-}
-
-impl EntryData {
-    pub fn kind(&self) -> EntryKind {
-        match self {
-            Self::Text => EntryKind::Text,
-            Self::Image { .. } => EntryKind::Image,
-            Self::Link { .. } => EntryKind::Link,
-            Self::Color { .. } => EntryKind::Color,
-            Self::File { .. } => EntryKind::File,
-            Self::Unknown => EntryKind::Unknown,
+macro_rules! entry_data_enum {
+    ($name:ident, $p:ty) => {
+        #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+        pub enum $name {
+            #[default]
+            Text,
+            Image {
+                file_path: $p,
+                thumb_path: Option<String>,
+                ocr_text: Option<String>,
+            },
+            Link {
+                url: String,
+                domain: String,
+                icon: String,
+            },
+            Color {
+                value: String,
+                format: String,
+            },
+            File {
+                source_app: Option<String>,
+            },
+            Unknown,
         }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub enum NewEntryData {
-    #[default]
-    Text,
-    Image {
-        file_path: Option<String>,
-        thumb_path: Option<String>,
-        ocr_text: Option<String>,
-    },
-    Link {
-        url: String,
-        domain: String,
-        icon: String,
-    },
-    Color {
-        value: String,
-        format: String,
-    },
-    File {
-        source_app: Option<String>,
-    },
-    Unknown,
-}
-
-impl NewEntryData {
-    pub fn kind(&self) -> EntryKind {
-        match self {
-            Self::Text => EntryKind::Text,
-            Self::Image { .. } => EntryKind::Image,
-            Self::Link { .. } => EntryKind::Link,
-            Self::Color { .. } => EntryKind::Color,
-            Self::File { .. } => EntryKind::File,
-            Self::Unknown => EntryKind::Unknown,
+        impl $name {
+            pub fn kind(&self) -> EntryKind {
+                match self {
+                    Self::Text => EntryKind::Text,
+                    Self::Image { .. } => EntryKind::Image,
+                    Self::Link { .. } => EntryKind::Link,
+                    Self::Color { .. } => EntryKind::Color,
+                    Self::File { .. } => EntryKind::File,
+                    Self::Unknown => EntryKind::Unknown,
+                }
+            }
         }
-    }
+    };
 }
+entry_data_enum!(EntryData, String);
+entry_data_enum!(NewEntryData, Option<String>);
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ClipboardEntry {
-    pub id: i64,
-    pub content_hash: String,
-    pub kind: EntryKind,
-    pub mime_type: String,
-    pub title: String,
-    pub preview_text: Option<String>,
-    pub text_content: Option<String>,
-    pub pinned: bool,
-    pub copied_at: i64,
-    pub updated_at: i64,
-    pub last_used_at: Option<i64>,
-    pub use_count: i64,
-    pub size_bytes: i64,
-    pub data: EntryData,
-}
+pub_struct!(#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)] ClipboardEntry;
+    id: i64; content_hash: String; kind: EntryKind; mime_type: String; title: String;
+    preview_text: Option<String>; text_content: Option<String>; pinned: bool; copied_at: i64;
+    updated_at: i64; last_used_at: Option<i64>; use_count: i64; size_bytes: i64; data: EntryData;
+    #[serde(skip)] code_lang: Option<CodeLanguage>);
 
+#[cfg(test)]
 impl ClipboardEntry {
-    #[cfg(test)]
-    pub fn test_text(id: i64, title: &str) -> Self {
+    fn test_base(id: i64, kind: EntryKind, mime: &str, title: &str, data: EntryData) -> Self {
         Self {
             id,
-            content_hash: "hash".to_string(),
-            kind: EntryKind::Text,
-            mime_type: "text/plain".to_string(),
-            title: title.to_string(),
+            content_hash: "hash".into(),
+            kind,
+            mime_type: mime.into(),
+            title: title.into(),
             preview_text: None,
             text_content: None,
             pinned: false,
@@ -156,211 +124,122 @@ impl ClipboardEntry {
             last_used_at: None,
             use_count: 0,
             size_bytes: 0,
-            data: EntryData::Text,
+            data,
+            code_lang: None,
         }
     }
-
-    #[cfg(test)]
+    pub fn test_text(id: i64, title: &str) -> Self {
+        Self::test_base(id, EntryKind::Text, "text/plain", title, EntryData::Text)
+    }
     pub fn test_image(id: i64, file_path: &str) -> Self {
-        Self {
+        Self::test_base(
             id,
-            content_hash: "hash".to_string(),
-            kind: EntryKind::Image,
-            mime_type: "image/png".to_string(),
-            title: "Image".to_string(),
-            preview_text: None,
-            text_content: None,
-            pinned: false,
-            copied_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            use_count: 0,
-            size_bytes: 0,
-            data: EntryData::Image {
-                file_path: file_path.to_string(),
+            EntryKind::Image,
+            "image/png",
+            "Image",
+            EntryData::Image {
+                file_path: file_path.into(),
                 thumb_path: None,
                 ocr_text: None,
             },
-        }
+        )
     }
-
-    #[cfg(test)]
     pub fn test_link(id: i64, url: &str, domain: &str) -> Self {
-        Self {
+        Self::test_base(
             id,
-            content_hash: "hash".to_string(),
-            kind: EntryKind::Link,
-            mime_type: "text/plain".to_string(),
-            title: domain.to_string(),
-            preview_text: None,
-            text_content: None,
-            pinned: false,
-            copied_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            use_count: 0,
-            size_bytes: 0,
-            data: EntryData::Link {
-                url: url.to_string(),
-                domain: domain.to_string(),
-                icon: "globe".to_string(),
+            EntryKind::Link,
+            "text/plain",
+            domain,
+            EntryData::Link {
+                url: url.into(),
+                domain: domain.into(),
+                icon: "globe".into(),
             },
-        }
+        )
     }
-
-    #[cfg(test)]
     pub fn test_color(id: i64, value: &str, format: &str) -> Self {
-        Self {
+        Self::test_base(
             id,
-            content_hash: "hash".to_string(),
-            kind: EntryKind::Color,
-            mime_type: "text/plain".to_string(),
-            title: value.to_string(),
-            preview_text: None,
-            text_content: None,
-            pinned: false,
-            copied_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            use_count: 0,
-            size_bytes: 0,
-            data: EntryData::Color {
-                value: value.to_string(),
-                format: format.to_string(),
+            EntryKind::Color,
+            "text/plain",
+            value,
+            EntryData::Color {
+                value: value.into(),
+                format: format.into(),
             },
-        }
+        )
     }
-
-    #[cfg(test)]
     pub fn test_file(id: i64, title: &str, uri_list: Option<&str>) -> Self {
-        Self {
+        let mut e = Self::test_base(
             id,
-            content_hash: "hash".to_string(),
-            kind: EntryKind::File,
-            mime_type: "text/uri-list".to_string(),
-            title: title.to_string(),
-            preview_text: None,
-            text_content: uri_list.map(str::to_string),
-            pinned: false,
-            copied_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            use_count: 0,
-            size_bytes: uri_list.map(str::len).unwrap_or_default() as i64,
-            data: EntryData::File { source_app: None },
-        }
+            EntryKind::File,
+            "text/uri-list",
+            title,
+            EntryData::File { source_app: None },
+        );
+        e.text_content = uri_list.map(str::to_string);
+        e.size_bytes = uri_list.map_or(0, str::len) as i64;
+        e
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct NewEntry {
-    pub content_hash: String,
-    pub mime_type: String,
-    pub title: String,
-    pub preview_text: Option<String>,
-    pub text_content: Option<String>,
-    pub size_bytes: i64,
-    pub data: NewEntryData,
-}
-
+pub_struct!(#[derive(Clone, Debug, Default)] NewEntry;
+    content_hash: String; mime_type: String; title: String; preview_text: Option<String>;
+    text_content: Option<String>; size_bytes: i64; data: NewEntryData);
 impl NewEntry {
     pub fn new(content_hash: String, mime_type: String, title: String) -> Self {
         Self {
             content_hash,
             mime_type,
             title,
-            preview_text: None,
-            text_content: None,
-            size_bytes: 0,
-            data: NewEntryData::default(),
+            ..Default::default()
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct SecretEntry {
-    pub id: i64,
-    pub source_entry_id: Option<i64>,
-    pub alias: String,
-    pub value: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub last_used_at: Option<i64>,
-    pub use_count: i64,
-}
+pub_struct!(#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)] SecretEntry;
+    id: i64; source_entry_id: Option<i64>; alias: String; value: String; created_at: i64;
+    updated_at: i64; last_used_at: Option<i64>; use_count: i64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EntryFilter {
-    All,
-    Code,
-    Text,
-    Images,
-    Files,
-    Links,
-    Colors,
-    Pinned,
-}
-
-impl EntryFilter {
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "code" => Self::Code,
-            "text" => Self::Text,
-            "images" | "image" => Self::Images,
-            "files" | "file" => Self::Files,
-            "links" | "link" => Self::Links,
-            "colors" | "color" => Self::Colors,
-            "pinned" => Self::Pinned,
-            _ => Self::All,
-        }
-    }
-}
+simple_enum!(EntryFilter; 8; All, Code, Text, Images, Files, Links, Colors, Pinned; parse All;
+    "code" => Code, "text" => Text, "images" | "image" => Images, "files" | "file" => Files,
+    "links" | "link" => Links, "colors" | "color" => Colors, "pinned" => Pinned);
+simple_enum!(SortMode; 5; Default, Recent, Oldest, Type, MostUsed; parse Default;
+    "recent" | "newest" => Recent, "oldest" => Oldest, "type" => Type, "most-used" => MostUsed);
 
 #[cfg(test)]
 mod tests {
-    use super::EntryFilter;
+    use super::{EntryFilter, SortMode};
 
     #[test]
-    fn parses_code_filter() {
-        assert_eq!(EntryFilter::parse("code"), EntryFilter::Code);
-    }
-
-    #[test]
-    fn parses_file_filter_aliases() {
-        assert_eq!(EntryFilter::parse("files"), EntryFilter::Files);
-        assert_eq!(EntryFilter::parse("file"), EntryFilter::Files);
-    }
-
-    #[test]
-    fn parses_sort_modes() {
-        use super::SortMode;
-        assert_eq!(SortMode::parse("default"), SortMode::Default);
-        assert_eq!(SortMode::parse("recent"), SortMode::Recent);
-        assert_eq!(SortMode::parse("newest"), SortMode::Recent);
-        assert_eq!(SortMode::parse("oldest"), SortMode::Oldest);
-        assert_eq!(SortMode::parse("type"), SortMode::Type);
-        assert_eq!(SortMode::parse("most-used"), SortMode::MostUsed);
-        assert_eq!(SortMode::parse("unknown"), SortMode::Default);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SortMode {
-    Default,
-    Recent,
-    Oldest,
-    Type,
-    MostUsed,
-}
-
-impl SortMode {
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "recent" | "newest" => Self::Recent,
-            "oldest" => Self::Oldest,
-            "type" => Self::Type,
-            "most-used" => Self::MostUsed,
-            _ => Self::Default,
-        }
+    fn parses_filters_and_sorts() {
+        assert_eq!(
+            (
+                EntryFilter::parse("code"),
+                EntryFilter::parse("files"),
+                EntryFilter::parse("file")
+            ),
+            (EntryFilter::Code, EntryFilter::Files, EntryFilter::Files)
+        );
+        assert_eq!(
+            (
+                SortMode::parse("default"),
+                SortMode::parse("recent"),
+                SortMode::parse("newest"),
+                SortMode::parse("oldest"),
+                SortMode::parse("type"),
+                SortMode::parse("most-used"),
+                SortMode::parse("x")
+            ),
+            (
+                SortMode::Default,
+                SortMode::Recent,
+                SortMode::Recent,
+                SortMode::Oldest,
+                SortMode::Type,
+                SortMode::MostUsed,
+                SortMode::Default
+            )
+        );
     }
 }

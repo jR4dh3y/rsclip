@@ -1,125 +1,97 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 use gio::prelude::*;
-use gtk4 as gtk;
+use gtk4::{self as gtk, prelude::*};
 
 use crate::cli::UiCommand;
 
-const APP_ID: &str = "io.github.radhey.rsclip";
-
 pub(crate) fn run() -> Result<()> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args: Vec<_> = std::env::args().skip(1).collect();
     match crate::cli::parse_args(&args)? {
-        UiCommand::List(args) => return crate::cli::cmd_list(&args),
+        UiCommand::List(a) => return crate::cli::cmd_list(&a),
         UiCommand::Help => {
             crate::cli::print_help();
             return Ok(());
         }
-        // A resident UI takes hotkey commands on its socket; only fall
-        // through to GApplication (session bus registration and forwarding)
-        // when none is listening and this process has to become it.
-        command @ (UiCommand::Show | UiCommand::Toggle) => {
-            let event = if command == UiCommand::Toggle {
+        cmd @ (UiCommand::Show | UiCommand::Toggle) => {
+            let ev = if cmd == UiCommand::Toggle {
                 rsclip_core::notify::TOGGLE_EVENT
             } else {
                 rsclip_core::notify::SHOW_EVENT
             };
             if rsclip_core::RsclipPaths::discover()
-                .is_ok_and(|paths| rsclip_core::notify::send_ui_command(&paths, event))
+                .is_ok_and(|p| rsclip_core::notify::send_ui_command(&p, ev))
             {
                 return Ok(());
             }
         }
         UiCommand::Preload | UiCommand::QuitUi => {}
     }
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        anyhow::bail!("rsclip overlay requires Wayland");
-    }
-
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
-        .build();
-    let runtime = Rc::new(RefCell::new(None));
-
-    {
-        let runtime = Rc::clone(&runtime);
-        app.connect_command_line(move |app, command_line| {
-            let args = command_line
-                .arguments()
-                .into_iter()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-
-            match handle_command(app, &runtime, &args) {
-                Ok(()) => gtk::glib::ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("rsclip: {err:#}");
-                    gtk::glib::ExitCode::FAILURE
-                }
+    anyhow::ensure!(
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        "rsclip overlay requires Wayland"
+    );
+    let app = gtk::Application::new(
+        Some("io.github.radhey.rsclip"),
+        gio::ApplicationFlags::HANDLES_COMMAND_LINE,
+    );
+    let rt = Rc::new(RefCell::new(None::<crate::window::UiRuntime>));
+    app.connect_command_line(move |app, cli| {
+        let a: Vec<_> = cli
+            .arguments()
+            .into_iter()
+            .skip(1)
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        match handle_command(app, &rt, &a) {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rsclip: {err:#}");
+                gtk::glib::ExitCode::FAILURE
             }
-        });
-    }
-
-    let status = app.run();
-    if status == gtk::glib::ExitCode::SUCCESS {
-        Ok(())
-    } else {
-        anyhow::bail!("rsclip exited with status {}", status.get())
-    }
+        }
+    });
+    let st = app.run();
+    anyhow::ensure!(
+        st == gtk::glib::ExitCode::SUCCESS,
+        "rsclip exited with status {}",
+        st.get()
+    );
+    Ok(())
 }
 
 fn handle_command(
     app: &gtk::Application,
-    runtime: &Rc<RefCell<Option<crate::window::UiRuntime>>>,
+    rt: &Rc<RefCell<Option<crate::window::UiRuntime>>>,
     args: &[String],
 ) -> Result<()> {
     match crate::cli::parse_args(args)? {
-        UiCommand::Show => {
-            ensure_runtime(app, runtime)?;
-            if let Some(runtime) = runtime.borrow().as_ref() {
-                runtime.show_reset()?;
-            }
-        }
-        UiCommand::Toggle => {
-            ensure_runtime(app, runtime)?;
-            if let Some(runtime) = runtime.borrow().as_ref() {
-                runtime.toggle()?;
-            }
-        }
-        UiCommand::Preload => {
-            ensure_runtime(app, runtime)?;
-            if let Some(runtime) = runtime.borrow().as_ref() {
-                runtime.preload()?;
-            }
-        }
-        UiCommand::QuitUi => {
-            app.quit();
-        }
-        UiCommand::List(args) => {
-            crate::cli::cmd_list(&args)?;
-        }
+        UiCommand::QuitUi => app.quit(),
+        UiCommand::List(a) => crate::cli::cmd_list(&a)?,
         UiCommand::Help => crate::cli::print_help(),
-    }
-    Ok(())
-}
-
-fn ensure_runtime(
-    app: &gtk::Application,
-    runtime: &Rc<RefCell<Option<crate::window::UiRuntime>>>,
-) -> Result<()> {
-    if runtime.borrow().is_none() {
-        match crate::window::build_ui(app) {
-            Ok(ui) => {
-                *runtime.borrow_mut() = Some(ui);
+        cmd @ (UiCommand::Show | UiCommand::Toggle | UiCommand::Preload) => {
+            if rt.borrow().is_none() {
+                match crate::window::build_ui(app) {
+                    Ok(ui) => *rt.borrow_mut() = Some(ui),
+                    Err(err) => {
+                        app.quit();
+                        return Err(err);
+                    }
+                }
             }
-            Err(err) => {
-                app.quit();
-                return Err(err);
+            if let Some(ui) = rt.borrow().as_ref() {
+                match cmd {
+                    UiCommand::Show => ui.show_reset()?,
+                    UiCommand::Toggle => crate::window::toggle_overlay(&ui.state, &ui.window),
+                    UiCommand::Preload => {
+                        WidgetExt::realize(&ui.window);
+                        crate::window::sync_topbar_from_state(&ui.state);
+                        crate::actions::update_mode_controls(&ui.state);
+                        crate::actions::refresh::refresh_entries(&ui.state)?;
+                    }
+                    _ => {}
+                }
             }
         }
     }
