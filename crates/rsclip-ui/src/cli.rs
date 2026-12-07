@@ -26,7 +26,23 @@ pub(crate) fn parse_args(args: &[String]) -> Result<UiCommand> {
 
 pub(crate) fn print_help() {
     println!(
-        "rsclip\n\nCommands:\n  rsclip [show|toggle|preload|quit-ui]\n  rsclip list [--json] [--query <q>] [--filter <f>] [--sort <s>] [--limit <n>]"
+        r#"rsclip
+
+Commands:
+  rsclip                  Show the resident clipboard UI
+  rsclip show             Show the resident clipboard UI
+  rsclip toggle           Toggle the resident clipboard UI
+  rsclip preload          Start and warm the resident UI without showing it
+  rsclip quit-ui          Quit the resident UI process
+  rsclip list [options]   List clipboard history
+
+List options:
+  --json                  Print JSON
+  --query <query>         Filter by query
+  --filter <filter>       all, code, text, images, files, links, colors, pinned
+  --sort <sort>           default, recent/newest, oldest, type, most-used
+  --limit <limit>         Maximum entries to print
+"#
     );
 }
 

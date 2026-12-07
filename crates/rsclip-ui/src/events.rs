@@ -202,13 +202,14 @@ fn run_list_batch(
             WorkerRequest::List(req) => list_req = Some(req),
         }
     }
-    if werr.is_some_and(|e| !send_resp(tx, WorkerResponse::WriteError(e))) {
-        return false;
-    }
-    list_req.is_none_or(|req| {
+    let listed = list_req.is_none_or(|req| {
         let res = with_db(conn, p, |d| load_cancellable_list(d, &req, g));
         send_resp(tx, WorkerResponse::List(req, res))
-    })
+    });
+    if !listed {
+        return false;
+    }
+    werr.is_none_or(|e| send_resp(tx, WorkerResponse::WriteError(e)))
 }
 
 fn load_cancellable_list(
@@ -417,6 +418,43 @@ mod tests {
             _ => panic!("expected list response"),
         }
         drop(workers.list_tx);
+        for p in [
+            &path,
+            &path.with_extension("sqlite-shm"),
+            &path.with_extension("sqlite-wal"),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn write_error_is_delivered_after_the_list_result() {
+        let path = std::env::temp_dir().join(format!(
+            "rsclip-ui-write-err-{}-{:?}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        drop(Database::open(&path).unwrap());
+        let ((tx, rx), (out, responses)) = (mpsc::channel(), mpsc::channel());
+        let g = Arc::new(AtomicU64::new(1));
+        tx.send(WorkerRequest::Write(WriteOp::SaveSecret {
+            entry_id: 404,
+            alias: "gone".into(),
+        }))
+        .unwrap();
+        tx.send(WorkerRequest::List(list_request(EntryFilter::All)))
+            .unwrap();
+        let mut conn = None;
+        let first = rx.recv().unwrap();
+        assert!(run_list_batch(&mut conn, &path, first, &rx, &out, &g));
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            WorkerResponse::List(_, Ok(_))
+        ));
+        assert!(matches!(
+            responses.try_recv().unwrap(),
+            WorkerResponse::WriteError(_)
+        ));
         for p in [
             &path,
             &path.with_extension("sqlite-shm"),

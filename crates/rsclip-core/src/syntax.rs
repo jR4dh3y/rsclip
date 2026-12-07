@@ -94,13 +94,53 @@ pub fn detect_code_language(text: &str) -> Option<CodeLanguage> {
         s.starts_with("<?php") => L::Php;
         f.starts_with("<?xml") => L::Xml;
         ci(f, b"<!doctype html") || f.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("<html")) || s.contains("<html") || (s.contains("<div") && s.contains("</div>")) || (s.contains("<span") && s.contains("</span>")) => L::Html;
-        ((tr.starts_with('{') && tr.ends_with('}')) || (tr.starts_with('[') && tr.ends_with(']'))) && s.contains(':') && if tr.len() <= MAX_SCAN { serde_json::from_str::<serde_json::Value>(tr).is_ok() } else { s[1..].trim_start().starts_with(['"', '{', '[']) } => L::Json;
-        s.starts_with('[') && s.contains("]\n") && s.contains('=') && tr.len() <= MAX_SCAN && toml::from_str::<toml::Value>(tr).is_ok() => L::Toml;
+        ((tr.starts_with('{') && tr.ends_with('}')) || (tr.starts_with('[') && tr.ends_with(']'))) && s.contains(':') && if tr.len() <= MAX_SCAN { serde_json::from_str::<serde_json::Value>(tr).is_ok() } else { json_large_prefix(s) } => L::Json;
+        s.starts_with('[') && s.contains("]\n") && s.contains('=') && if tr.len() <= MAX_SCAN { toml::from_str::<toml::Value>(tr).is_ok() } else { toml_header_assignment(s) } => L::Toml;
         s.bytes().any(|b| b";(\n".contains(&b)) && s.lines().any(|l| { let t = l.trim_start(); ["select ", "insert into ", "create table ", "update ", "alter table ", "delete from ", "with "].iter().any(|k| t.len() >= k.len() && t.as_bytes()[..k.len()].eq_ignore_ascii_case(k.as_bytes())) }) && SQL_PATS.split('|').any(|p| { let (a, b) = p.split_once('~').unwrap(); ci(s, a.as_bytes()) && (b.is_empty() || ci(s, b.as_bytes())) }) => L::Sql;
         s.contains('{') && s.contains('}') && CSS_PROPS.split('|').filter(|p| s.contains(p)).count() >= 2 => L::Css;
         { let (h, b, l) = (s.lines().any(|l| l.starts_with('#') && any(l.get(..4).unwrap_or(l), "# |## |### ")), s.lines().filter(|l| any(l.trim_start().get(..2).unwrap_or(""), "- |* ")).count() >= 2, s.contains("](") && any(s, "http://|https://")); (h && (s.contains("```") || l || b)) || (s.contains("```") && (l || b)) } => L::Markdown;
     );
     score_code(s).or_else(|| detect_yaml(s).then_some(L::Yaml))
+}
+
+fn json_large_prefix(s: &str) -> bool {
+    let rest = s[1..].trim_start();
+    let b = rest.as_bytes();
+    matches!(b.first(), Some(b'"' | b'{' | b'[' | b'-' | b'0'..=b'9'))
+        || rest.starts_with("true")
+        || rest.starts_with("false")
+        || rest.starts_with("null")
+}
+
+fn toml_header_assignment(s: &str) -> bool {
+    let mut header = false;
+    for line in s.lines() {
+        let t = line.trim();
+        if !header {
+            let inner = t.trim_start_matches('[').trim_end_matches(']').trim();
+            header = t.starts_with('[')
+                && t.ends_with(']')
+                && !inner.is_empty()
+                && !inner.contains(['[', ']'])
+                && inner
+                    .trim_matches('"')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        if !k.is_empty()
+            && !v.trim().is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_yaml(s: &str) -> bool {
@@ -151,7 +191,7 @@ fn rules() -> &'static RuleTable {
         }
         kw[0][34] = 4;
         let mask = |s: &str| s.split('+').filter(|x| !x.is_empty()).fold(0, |m, w| m | kw_bit(w));
-        let raw = "0~4~~~-> Option<|-> Result<|Ok(|Err(|Vec<|BinaryHeap::|HashMap<|Arc<|Rc<|Box<;;0~2~~~::;;0~5~~~println!|eprintln!|format!|vec!|panic!|dbg!|assert!;;0~5~~~use std::|use core::|use crate::;;0~6~~~#[derive(|#[inline]|#[test];;1~4~~~else:;;1~6~~~if __name__ == '__main__':|if __name__ == \"__main__\":;;1~5~~~is None|is not None;;1~5~~~int(input())|input().split()|sys.stdin|bisect.;;2~5~~~: string|: number|: boolean|: any|as const;;3~5~~~console.log(;;3~3~~~=>;;4~5~~~:=;;4~5~~~fmt.Println|fmt.Printf;;5~6~~~std::;;5~6~~~cout <<|cin >>;;5~6~~~template <|template<;;6~6~~~#include <|#include \";;6~4~~~#define ;;6~5~~~int main(|int main ();;7~3~~~public class ;;7~6~~~public static void main;;7~6~~~System.out.println;;8~3~~~public class ;;8~4~~~public static void main;;8~6~~~using System;|namespace ;;8~6~~~Console.WriteLine;;9~4~~~sudo |chmod ;;9~2~~~echo ;;9~4~~~curl & | | -;;9~4~~~export &=;;9~5~~~if [ &then|fi;;10~5~~~attr_accessor ;;10~3~~~puts ;;0~4~struct~pub+BR~;;0~4~enum~pub+BR~;;0~5~match~~=>;;1~2~~import+from~;;1~3~print~~(;;1~6~PYB~~~;;1~3~PY_T+!BR~~~;;1~3~!CC~~ // |// 2;;3~2~~const+let+var~;;3~2~~export+import~;;4~4~go+func~~~;;4~5~type~~struct {;;10~5~def+end~~~;;11~5~local~function+EQ~;;11~4~nil+then~~~";
+        let raw = "0~4~~~-> Option<|-> Result<|Ok(|Err(|Vec<|BinaryHeap::|HashMap<|Arc<|Rc<|Box<;;0~2~~~::;;0~5~~~println!|eprintln!|format!|vec!|panic!|dbg!|assert!;;0~5~~~use std::|use core::|use crate::;;0~6~~~#[derive(|#[inline]|#[test];;1~4~~~else:;;1~6~~~if __name__ == '__main__':|if __name__ == \"__main__\":;;1~5~~~is None|is not None;;1~5~~~int(input())|input().split()|sys.stdin|bisect.;;2~5~~~: string|: number|: boolean|: any|as const;;3~5~~~console.log(;;3~3~~~=>;;4~5~~~:=;;4~5~~~fmt.Println|fmt.Printf;;5~6~~~std::;;5~6~~~cout <<|cin >>;;5~6~~~template <|template<;;6~6~~~#include <|#include \";;6~4~~~#define ;;6~5~~~int main(|int main ();;7~3~~~public class ;;7~6~~~public static void main;;7~6~~~System.out.println;;8~3~~~public class ;;8~4~~~public static void main;;8~6~~~using System;|namespace ;;8~6~~~Console.WriteLine;;9~4~~~sudo |chmod ;;9~2~~~echo ;;9~4~~~curl & | | -;;9~4~~~export &=;;9~5~~~if [ &then|fi;;10~5~~~attr_accessor ;;10~3~~~puts ;;0~4~struct~pub+BR~;;0~4~enum~pub+BR~;;0~5~match~~=>;;1~2~~import+from~;;1~3~print~~(;;1~6~PYB~~;;1~3~PY_T+!BR~~;;1~3~!CC~~ // |// 2;;3~2~~const+let+var~;;3~2~~export+import~;;4~4~go+func~~;;4~5~type~~struct {;;10~5~def+end~~;;11~5~local~function+EQ~;;11~4~nil+then~~";
         let rules = raw.split(";;").map(|r| {
             let p: Vec<_> = r.splitn(5, '~').collect();
             let (a, b) = p[4].split_once('&').unwrap_or((p[4], ""));
@@ -438,6 +478,24 @@ mod tests {
             detect_code_language("Meeting note 42: follow up with the team about the release plan"),
             None
         );
+    }
+
+    #[test]
+    fn python_block_does_not_require_a_tilde() {
+        assert_eq!(
+            detect_code_language("if ready:\n    do_work()"),
+            Some(CodeLanguage::Python)
+        );
+    }
+
+    #[test]
+    fn large_structured_documents_stay_highlighted() {
+        let toml = format!("[settings]\nname = \"{}\"\n", "x".repeat(6_000));
+        assert!(toml.len() > MAX_SCAN);
+        assert_eq!(detect_code_language(&toml), Some(CodeLanguage::Toml));
+        let json = format!("[0, {{\"k\": \"{}\"}}]", "y".repeat(6_000));
+        assert!(json.len() > MAX_SCAN);
+        assert_eq!(detect_code_language(&json), Some(CodeLanguage::Json));
     }
 
     #[test]

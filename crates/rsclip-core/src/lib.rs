@@ -156,7 +156,8 @@ pub mod ocr {
     use anyhow::{Context, Result, bail};
     use std::{
         io::Read,
-        process::{Command, Stdio},
+        os::unix::process::CommandExt,
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -169,7 +170,8 @@ pub mod ocr {
         let mut c = Command::new(cmd);
         c.args([img, "stdout", "-l", lang])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         let mut ch = c.spawn().with_context(|| format!("spawning {cmd}"))?;
         let drain = |mut pipe: Box<dyn Read + Send>| {
             thread::spawn(move || {
@@ -193,7 +195,13 @@ pub mod ocr {
                     break s;
                 }
                 if Instant::now() >= dl {
-                    let _ = (ch.kill(), ch.wait(), out_t.join(), err_t.join());
+                    stop_group(&mut ch);
+                    // A grandchild can keep the pipes open after the direct child
+                    // dies. Don't wait for those readers past a short bound.
+                    let _ = (
+                        finish_drain(out_t, Duration::from_millis(200)),
+                        finish_drain(err_t, Duration::from_millis(200)),
+                    );
                     bail!("{cmd} timed out after {secs}s");
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -210,11 +218,49 @@ pub mod ocr {
         );
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
+
+    fn stop_group(ch: &mut Child) {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = ch.id() as i32;
+        // The child is its own process-group leader. Signal the group so a
+        // wrapper's descendants cannot keep the output pipes open.
+        unsafe {
+            kill(-pid, 9);
+            kill(pid, 9);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match ch.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = ch.try_wait();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish_drain(handle: thread::JoinHandle<Vec<u8>>, bound: Duration) -> Vec<u8> {
+        let start = Instant::now();
+        while !handle.is_finished() && start.elapsed() < bound {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            handle.join().unwrap_or_default()
+        } else {
+            drop(handle);
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -363,5 +409,56 @@ mod tests {
         favicons::clear_cache(&paths).unwrap();
         assert!(favicons::should_enqueue(&paths, "github.com"));
         let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ocr_timeout_does_not_wait_on_grandchild_pipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsclip-ocr-timeout-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("wrap.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 20 &\nwait\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err = ocr::run_tesseract_with_options(
+            script.to_str().unwrap(),
+            "eng",
+            script.to_str().unwrap(),
+            1,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "timeout returned in {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ocr_success_keeps_full_stdout() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsclip-ocr-ok-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ok.sh");
+        std::fs::write(&script, "#!/bin/sh\necho 'hello ocr'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out =
+            ocr::run_tesseract_with_options("img", "eng", script.to_str().unwrap(), 5).unwrap();
+        assert_eq!(out, "hello ocr");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,38 @@ impl Database {
         if cur >= SCHEMA_USER_VERSION {
             return Ok(());
         }
+        // Foreign keys cannot change inside a transaction. Turn them off before
+        // taking the write lock so a table rebuild can drop `entries`.
+        self.conn.pragma_update(None, "foreign_keys", false)?;
+        if let Err(err) = self.conn.execute_batch("BEGIN IMMEDIATE") {
+            self.conn.pragma_update(None, "foreign_keys", true)?;
+            return Err(err.into());
+        }
+        let res = (|| -> Result<bool> {
+            let cur: i32 = self
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if cur >= SCHEMA_USER_VERSION {
+                return Ok(false);
+            }
+            let rebuilt = self.migrate_locked(cur)?;
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
+            Ok(rebuilt)
+        })();
+        let fin = self
+            .conn
+            .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        self.conn.pragma_update(None, "foreign_keys", true)?;
+        let rebuilt = res?;
+        fin?;
+        if rebuilt {
+            let _ = self.conn.execute_batch("VACUUM");
+        }
+        Ok(())
+    }
+
+    fn migrate_locked(&self, cur: i32) -> Result<bool> {
         if cur < 1 {
             self.conn.execute_batch(&format!("CREATE TABLE IF NOT EXISTS entries ({ENTRIES_COLS_DDL});CREATE TABLE IF NOT EXISTS ocr_results (entry_id INTEGER PRIMARY KEY, status TEXT NOT NULL, text TEXT, language TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY(entry_id) REFERENCES entries(id));CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY AUTOINCREMENT, source_entry_id INTEGER UNIQUE, alias TEXT NOT NULL, value TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER, use_count INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(source_entry_id) REFERENCES entries(id));CREATE INDEX IF NOT EXISTS idx_secrets_alias ON secrets(alias);CREATE INDEX IF NOT EXISTS idx_secrets_value ON secrets(value);"))?;
             self.ensure_columns("entries", "code_lang:TEXT|file_path:TEXT|thumb_path:TEXT|source_app:TEXT|link_url:TEXT|link_domain:TEXT|link_icon:TEXT|color_value:TEXT|color_format:TEXT|pinned:INTEGER NOT NULL DEFAULT 0|copied_at:INTEGER NOT NULL DEFAULT 0|updated_at:INTEGER NOT NULL DEFAULT 0|last_used_at:INTEGER|use_count:INTEGER NOT NULL DEFAULT 0|size_bytes:INTEGER NOT NULL DEFAULT 0|deleted:INTEGER NOT NULL DEFAULT 0")?;
@@ -47,7 +79,8 @@ impl Database {
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS entry_text (entry_id INTEGER PRIMARY KEY, code_lang TEXT, body TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_secrets_value ON secrets(value);")?;
         self.ensure_columns("entries", "code_lang:TEXT")?;
         self.ensure_columns("entry_text", "deleted:INTEGER NOT NULL DEFAULT 0")?;
-        if self.col_names("entries")?.last().map(String::as_str) != Some("text_content") {
+        let rebuilt = self.col_names("entries")?.last().map(String::as_str) != Some("text_content");
+        if rebuilt {
             self.rebuild_entries_table()?;
         }
         let p = ENTRY_TEXT_PREFIX_CHARS;
@@ -105,31 +138,17 @@ impl Database {
              CREATE TRIGGER ocr_after_update_fts AFTER UPDATE OF text ON ocr_results BEGIN DELETE FROM entry_fts WHERE rowid=NEW.entry_id; {fts_ocr_n} END;\
              CREATE TRIGGER ocr_after_delete_fts AFTER DELETE ON ocr_results BEGIN DELETE FROM entry_fts WHERE rowid=OLD.entry_id; {fts_ocr_o} END;"
         ))?;
-        self.conn
-            .pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
-        Ok(())
+        Ok(rebuilt)
     }
 
     fn rebuild_entries_table(&self) -> Result<()> {
-        self.conn.pragma_update(None, "foreign_keys", false)?;
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<()> {
-            let q = "SELECT seq FROM sqlite_sequence WHERE name='entries'";
-            let seq: Option<i64> = self.conn.query_row(q, [], |r| r.get(0)).optional()?;
-            self.conn.execute_batch(&format!("DROP TABLE IF EXISTS entries_rebuild; CREATE TABLE entries_rebuild ({ENTRIES_COLS_DDL}); INSERT INTO entries_rebuild ({ENTRIES_COLS_LIST}) SELECT {ENTRIES_COLS_LIST} FROM entries; DROP TABLE entries; ALTER TABLE entries_rebuild RENAME TO entries;"))?;
-            if let Some(seq) = seq {
-                let u = "UPDATE sqlite_sequence SET seq=max(seq,?1) WHERE name='entries'";
-                self.conn.execute(u, params![seq])?;
-            }
-            Ok(())
-        })();
-        let fin = self
-            .conn
-            .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" });
-        self.conn.pragma_update(None, "foreign_keys", true)?;
-        res?;
-        fin?;
-        let _ = self.conn.execute_batch("VACUUM");
+        let q = "SELECT seq FROM sqlite_sequence WHERE name='entries'";
+        let seq: Option<i64> = self.conn.query_row(q, [], |r| r.get(0)).optional()?;
+        self.conn.execute_batch(&format!("DROP TABLE IF EXISTS entries_rebuild; CREATE TABLE entries_rebuild ({ENTRIES_COLS_DDL}); INSERT INTO entries_rebuild ({ENTRIES_COLS_LIST}) SELECT {ENTRIES_COLS_LIST} FROM entries; DROP TABLE entries; ALTER TABLE entries_rebuild RENAME TO entries;"))?;
+        if let Some(seq) = seq {
+            let u = "UPDATE sqlite_sequence SET seq=max(seq,?1) WHERE name='entries'";
+            self.conn.execute(u, params![seq])?;
+        }
         Ok(())
     }
 

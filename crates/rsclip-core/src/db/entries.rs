@@ -159,28 +159,24 @@ impl Database {
         has_active_secret_value(v: &str) => "SELECT EXISTS(SELECT 1 FROM secrets WHERE deleted=0 AND value=?1)", [v];
     );
 
+    fn indexed_hits(&self, fts: &str) -> Result<usize> {
+        self.count(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM entry_fts WHERE entry_fts MATCH ?1 LIMIT ?2)",
+            params![fts, (FTS_PAGE_CAP + 1) as i64],
+        )
+    }
+
     fn list_page(&self, q: &str, f: F, s: S, n: usize, off: usize, full: bool) -> Entries {
         let (t, l, o) = (q.trim(), n as i64, off as i64);
         if let Some(fts) = fts_match_expr(t, f) {
-            let cs =
-                "SELECT COUNT(*) FROM (SELECT 1 FROM entry_fts WHERE entry_fts MATCH ?1 LIMIT ?2)";
-            let hits = self.count(cs, params![&fts, (FTS_PAGE_CAP + 1) as i64])?;
+            let hits = self.indexed_hits(&fts)?;
             if hits == 0 {
                 return Ok(Vec::new());
             }
             if hits <= FTS_PAGE_CAP {
-                let (asc, ord) = (t.is_ascii(), ORDER_SQL[s as usize]);
-                let lim = if asc {
-                    " LIMIT ?2 OFFSET ?3"
-                } else {
-                    " LIMIT ?3 OFFSET ?4"
-                };
-                let sql = format!("{}{ord}{lim}", fts_join(cols(full), f, !asc));
-                return if asc {
-                    self.rows(&sql, params![fts, l, o], entry_from_row)
-                } else {
-                    self.rows(&sql, params![fts, like_pat(t), l, o], entry_from_row)
-                };
+                let ord = ORDER_SQL[s as usize];
+                let sql = format!("{}{ord} LIMIT ?3 OFFSET ?4", fts_join(cols(full), f, true));
+                return self.rows(&sql, params![fts, like_pat(t), l, o], entry_from_row);
             }
         }
         let sql = entry_page_sql(f, s, !t.is_empty(), full);
@@ -194,14 +190,13 @@ impl Database {
     pub fn count_entries(&self, q: &str, f: F) -> Result<usize> {
         let t = q.trim();
         if let Some(fts) = fts_match_expr(t, f) {
-            return if t.is_ascii() {
-                self.count(
-                    "SELECT COUNT(*) FROM entry_fts WHERE entry_fts MATCH ?1",
-                    params![fts],
-                )
-            } else {
-                self.count(&fts_join("COUNT(*)", f, true), params![fts, like_pat(t)])
-            };
+            let hits = self.indexed_hits(&fts)?;
+            if hits == 0 {
+                return Ok(0);
+            }
+            if hits <= FTS_PAGE_CAP {
+                return self.count(&fts_join("COUNT(*)", f, true), params![fts, like_pat(t)]);
+            }
         }
         let sql = entry_count_sql(f, !t.is_empty());
         if t.is_empty() {

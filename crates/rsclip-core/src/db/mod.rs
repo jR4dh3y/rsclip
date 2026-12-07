@@ -930,6 +930,44 @@ mod tests {
     }
 
     #[test]
+    fn indexed_search_count_matches_like_page() {
+        let path = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.transaction(|db| {
+            for i in 0..256 {
+                db.upsert_entry(&text_entry(
+                    &format!("kelvin-sign-{i}"),
+                    &format!("prefix \u{212A}elvin-{i}"),
+                ))?;
+            }
+            db.upsert_entry(&text_entry("kelvin-ascii", "plain kelvin sample"))?;
+            Ok(())
+        })
+        .unwrap();
+        let (q, f) = ("kel", EntryFilter::All);
+        let count = db.count_entries(q, f).unwrap();
+        let mut rows = Vec::new();
+        let mut off = 0;
+        loop {
+            let page = db
+                .list_entries_page(q, f, SortMode::Default, 50, off)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            off += page.len();
+            rows.extend(page);
+        }
+        assert_eq!(rows.len(), count);
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].content_hash, "kelvin-ascii");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    }
+
+    #[test]
     fn migration_v4_backfills_entry_text_and_code_languages() {
         let path = temp_db_path();
         let db = Database::open(&path).unwrap();

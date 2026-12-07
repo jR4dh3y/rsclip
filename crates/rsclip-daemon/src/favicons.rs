@@ -29,7 +29,7 @@ fns!(
         }
     };
     allowed(origin: &Url, t: &Url) -> bool => matches!(t.scheme(), "http" | "https") && t.host_str().is_some_and(|h| Some(h) == origin.host_str() || is_fetchable_domain(h));
-    is_svg(v: &str) -> bool => { let p = v.split(['?', '#']).next().unwrap_or(v); p.len() >= 4 && p[p.len() - 4..].eq_ignore_ascii_case(".svg") };
+    is_svg(v: &str) -> bool => { let p = v.split(['?', '#']).next().unwrap_or(v); p.get(p.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".svg")) };
     is_fetchable_domain(d: &str) -> bool => {
         let Some((head, tld)) = d.rsplit_once('.') else { return false };
         !head.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
@@ -263,5 +263,15 @@ mod tests {
             (found.len(), found[0].0.as_str()),
             (1, "https://cdn.example.com/ok.png")
         );
+        assert!(!is_svg("/图标"));
+        assert!(is_svg("/图标.svg"));
+        assert!(is_svg("/icon.SVG?cache=1"));
+        assert!(!is_svg("/icon.png"));
+        let unicode = discover_icon_candidates(
+            &pub_o,
+            r#"<link rel="icon" href="/图标"><link rel="icon" href="/ok.png">"#,
+        );
+        assert!(unicode.iter().any(|u| u.0.path().ends_with("ok.png")));
+        assert!(unicode.iter().any(|u| !u.0.path().ends_with("ok.png")));
     }
 }
