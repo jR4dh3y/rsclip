@@ -563,6 +563,7 @@ fn synthetic_text_entry(id: i64, text: String) -> ClipboardEntry {
         last_used_at: None,
         use_count: 0,
         data: EntryData::Text,
+        code_lang: None,
     }
 }
 

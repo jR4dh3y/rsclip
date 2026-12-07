@@ -1,48 +1,33 @@
 mod entries;
-mod ocr;
 #[cfg(test)]
 mod perf_tests;
-mod rows;
 mod schema;
-mod secrets;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
-/// Characters of each text entry kept in the `entry_text` side table. Search
-/// scans this prefix, and previews (capped at 64 KiB) read it instead of the
-/// full payload. `substr` counts characters, so this covers 64 KiB + 1 bytes.
 pub const ENTRY_TEXT_PREFIX_CHARS: usize = 64 * 1024 + 1;
 
-/// SQLite database connection handle for rsclip history, secrets, and OCR results.
 pub struct Database {
     conn: Connection,
 }
 
 impl Database {
-    /// Open the SQLite database at `path`, enabling WAL mode, foreign keys, and running migrations.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating database directory {}", parent.display()))?;
         }
         let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // Truncate the WAL after checkpoints: long-lived UI connections would
-        // otherwise keep it at its peak size (one large write can grow it to
-        // tens of megabytes).
-        conn.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.pragma_update(None, "cache_size", -64000)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=16777216; \
+             PRAGMA busy_timeout=5000; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
+        )?;
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
     }
 
-    /// Run `f` inside a single SQLite transaction (rollback on error).
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let tx = self.conn.unchecked_transaction()?;
         let value = f(self)?;
@@ -50,7 +35,6 @@ impl Database {
         Ok(value)
     }
 
-    /// Access the underlying SQLite connection for profiling, diagnostics, or benchmarks.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -946,6 +930,44 @@ mod tests {
     }
 
     #[test]
+    fn indexed_search_count_matches_like_page() {
+        let path = temp_db_path();
+        let db = Database::open(&path).unwrap();
+        db.transaction(|db| {
+            for i in 0..256 {
+                db.upsert_entry(&text_entry(
+                    &format!("kelvin-sign-{i}"),
+                    &format!("prefix \u{212A}elvin-{i}"),
+                ))?;
+            }
+            db.upsert_entry(&text_entry("kelvin-ascii", "plain kelvin sample"))?;
+            Ok(())
+        })
+        .unwrap();
+        let (q, f) = ("kel", EntryFilter::All);
+        let count = db.count_entries(q, f).unwrap();
+        let mut rows = Vec::new();
+        let mut off = 0;
+        loop {
+            let page = db
+                .list_entries_page(q, f, SortMode::Default, 50, off)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            off += page.len();
+            rows.extend(page);
+        }
+        assert_eq!(rows.len(), count);
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].content_hash, "kelvin-ascii");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    }
+
+    #[test]
     fn migration_v4_backfills_entry_text_and_code_languages() {
         let path = temp_db_path();
         let db = Database::open(&path).unwrap();
@@ -1118,7 +1140,7 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(columns.last().map(String::as_str), Some("text_content"));
-        assert_eq!(columns.len(), 22);
+        assert_eq!(columns.len(), 23);
 
         let code = db.get_entry(1).unwrap().unwrap();
         assert!(code.pinned);

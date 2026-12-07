@@ -3,98 +3,63 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 use rsclip_indra_ocr::{IndraOcr, default_model_dir, plain_text};
 
-const HELP: &str = "rsclip-ocr IMAGE [stdout] [-l LANGUAGE] [--model-dir DIR] [--threads N]
+const HELP: &str = "rsclip-ocr IMAGE [stdout] [-l LANGUAGE] [--model-dir DIR] [--threads N]\n\n\
+Native Indra OCR; prints plain text. Accepts Tesseract-style: IMAGE stdout -l eng.";
 
-Native Indra OCR; prints plain text. No Python or OpenCV dependency.
-Accepts rsclip's Tesseract-style invocation: IMAGE stdout -l eng.
-LANGUAGE is accepted for compatibility; Indra detects supported scripts automatically.
-Models: --model-dir, INDRA_OCR_MODEL_DIR, or the rsclip cache directory.
-Download models first using scripts/fetch-indra-models.sh.
---threads defaults to 4. Inputs: PNG, JPEG, WebP, ICO. No PDF support.";
-
-#[derive(Debug)]
-struct Options {
-    image: PathBuf,
-    model_dir: Option<PathBuf>,
-    threads: usize,
-}
-
-fn parse(args: Vec<String>) -> Result<Options> {
-    let mut args = args.into_iter();
-    let mut image = None;
-    let mut model_dir = None;
-    let mut threads = 4;
-    let mut stdout = false;
-    let mut positional_only = false;
-    while let Some(arg) = args.next() {
-        if !positional_only {
+fn parse(args: Vec<String>) -> Result<(PathBuf, Option<PathBuf>, usize)> {
+    let (mut it, mut img, mut dir, mut thr, mut stdout, mut pos) =
+        (args.into_iter(), None, None, 4usize, false, false);
+    while let Some(arg) = it.next() {
+        if !pos && arg.starts_with('-') {
             match arg.as_str() {
-                "--" => {
-                    positional_only = true;
-                    continue;
-                }
-                "--model-dir" => {
-                    model_dir = Some(PathBuf::from(
-                        args.next().context("--model-dir needs a path")?,
-                    ));
-                    continue;
-                }
+                "--" => pos = true,
+                "--model-dir" => dir = Some(it.next().context("--model-dir needs a path")?.into()),
                 "--threads" => {
-                    threads = args
-                        .next()
-                        .context("--threads needs a number")?
-                        .parse()
-                        .context("invalid --threads")?;
-                    ensure!(threads > 0, "threads must be at least 1");
-                    continue;
+                    let s = it.next().context("--threads needs a number")?;
+                    thr = s.parse().context("invalid --threads")?;
+                    ensure!(thr > 0, "threads must be at least 1");
                 }
                 "-l" => {
-                    let _language = args.next().context("-l needs a language")?;
-                    continue;
+                    it.next().context("-l needs a language")?;
                 }
-                value if value.starts_with('-') => bail!("unknown option: {value}"),
-                _ => {}
+                v => bail!("unknown option: {v}"),
             }
+            continue;
         }
-        if image.is_none() {
-            image = Some(PathBuf::from(arg));
+        if img.is_none() {
+            img = Some(arg.into());
         } else if arg == "stdout" && !stdout {
             stdout = true;
         } else {
             bail!("unexpected argument: {arg}; only stdout output is supported");
         }
     }
-    Ok(Options {
-        image: image.context("an image path is required; see --help")?,
-        model_dir,
-        threads,
-    })
-}
-
-fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["--help"] || args == ["-h"] {
-        println!("{HELP}");
-        return Ok(());
-    }
-    if args == ["--version"] {
-        println!("rsclip-ocr {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    let options = parse(args)?;
-    let model_dir = options
-        .model_dir
-        .map(Ok)
-        .unwrap_or_else(default_model_dir)?;
-    let mut ocr = IndraOcr::load(model_dir, options.threads)?;
-    println!("{}", plain_text(&ocr.recognize_file(options.image)?));
-    Ok(())
+    Ok((
+        img.context("an image path is required; see --help")?,
+        dir,
+        thr,
+    ))
 }
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("rsclip-ocr: {error:#}");
-        std::process::exit(1);
+    let res = (|| -> Result<String> {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if args == ["--help"] || args == ["-h"] {
+            return Ok(HELP.into());
+        }
+        if args == ["--version"] {
+            return Ok(format!("rsclip-ocr {}", env!("CARGO_PKG_VERSION")));
+        }
+        let (img, dir, thr) = parse(args)?;
+        let mut ocr = IndraOcr::load(dir.map(Ok).unwrap_or_else(default_model_dir)?, thr)?;
+        Ok(plain_text(&ocr.recognize_file(img)?))
+    })();
+    match res {
+        Ok(out) => println!("{out}"),
+        Err(err) => {
+            eprintln!("rsclip-ocr: {err:#}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -103,8 +68,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_rsclip_command_contract_and_native_options() {
-        let options = parse(
+    fn parses_valid_and_rejects_invalid_invocations() {
+        let o = parse(
             [
                 "/tmp/clip.png",
                 "stdout",
@@ -119,18 +84,19 @@ mod tests {
             .to_vec(),
         )
         .unwrap();
-        assert_eq!(options.image, PathBuf::from("/tmp/clip.png"));
-        assert_eq!(options.model_dir, Some(PathBuf::from("/tmp/models")));
-        assert_eq!(options.threads, 2);
-    }
-
-    #[test]
-    fn rejects_incomplete_or_unsupported_invocations() {
+        assert_eq!(
+            o,
+            (
+                PathBuf::from("/tmp/clip.png"),
+                Some(PathBuf::from("/tmp/models")),
+                2
+            )
+        );
         for args in [
             vec![],
-            vec!["image.png", "-l"],
-            vec!["image.png", "--threads", "0"],
-            vec!["image.png", "output.txt"],
+            vec!["a.png", "-l"],
+            vec!["a.png", "--threads", "0"],
+            vec!["a.png", "out.txt"],
         ] {
             assert!(parse(args.into_iter().map(str::to_string).collect()).is_err());
         }

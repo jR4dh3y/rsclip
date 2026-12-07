@@ -263,6 +263,7 @@ fn synthetic_text_entry(id: i64, text: &str) -> rsclip_core::models::ClipboardEn
         use_count: 0,
         size_bytes: text.len() as i64,
         data: EntryData::Text,
+        code_lang: None,
     }
 }
 
