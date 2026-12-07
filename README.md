@@ -357,6 +357,6 @@ rsclipd favicons refresh    # re-queue favicon fetches for all link domains in h
 
 ## Release and AUR
 
-Build the release archive locally with `./scripts/build-release-archive.sh 0.1.25`.
-Pushing a matching `v0.1.25` tag runs the release workflow, publishes the archive,
+Build the release archive locally with `./scripts/build-release-archive.sh 0.1.26`.
+Pushing a matching `v0.1.26` tag runs the release workflow, publishes the archive,
 and updates the `rsclip-bin` AUR package.
